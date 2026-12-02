@@ -405,6 +405,8 @@
   <div id="fbody">
     <div class="statsec">Deck</div>
     <div id="deckList"></div>
+    <div class="statsec">Date added</div>
+    <div id="addedList"></div>
     <div class="statsec">Card age</div>
     <div class="fbulk"><button data-set="ages-all">Select all</button><button data-set="ages-none">Deselect all</button></div>
     <div id="ageList"></div>
@@ -501,6 +503,7 @@
   //          per-device with max(), so importing the same file twice is a no-op.
   //   t      last practised (ms). Decides whose `prog` wins in a merge.
   //   e      last text/tag edit (ms). Decides whose wording wins.
+  //   a      when the card was added (ms). Merges keep the earliest.
   //   del    tombstone timestamp — deleted, but kept so the delete can travel.
   let deck = load(DECK_KEY, []);
   let settings = load(SET_KEY, { youngAt: 5, matureAt: 10, elderlyAt: 20 });
@@ -669,13 +672,57 @@
   }
   function ageSelected(c) { return settings.ages.includes(ageOf(c)); }
 
+  // ---------- date added ----------
+  // Calendar days in local time, so "today" starts at your midnight.
+  // "This week" is the last 7 days including today, not since Monday, so it
+  // never shrinks to a single day at the start of a week.
+  const ADDED = [
+    { key: "any",       label: "Any time" },
+    { key: "today",     label: "Today" },
+    { key: "yesterday", label: "Yesterday" },
+    { key: "week",      label: "This week", sub: "last 7 days" }
+  ];
+  const ADDED_KEYS = ADDED.map(a => a.key);
+  function dayStart(daysAgo) {
+    const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - daysAgo);
+    return d.getTime();
+  }
+  function addedIn(key, c) {
+    const a = c.a || 0;
+    if (key === "today") return a >= dayStart(0);
+    if (key === "yesterday") return a >= dayStart(1) && a < dayStart(0);
+    if (key === "week") return a >= dayStart(6);
+    return true;
+  }
+  function addedSelected(c) { return addedIn(settings.added, c); }
+  // "added today", "added 3 days ago", "added 12 Nov"
+  function addedLabel(c) {
+    if (!c.a) return "";
+    const days = Math.round((dayStart(0) - new Date(c.a).setHours(0, 0, 0, 0)) / 86400000);
+    if (days <= 0) return "added today";
+    if (days === 1) return "added yesterday";
+    if (days < 7) return `added ${days} days ago`;
+    const d = new Date(c.a), sameYear = d.getFullYear() === new Date().getFullYear();
+    return "added " + d.toLocaleDateString(undefined,
+      sameYear ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", year: "numeric" });
+  }
+  // Cards made before this field existed: their id carries the time the app
+  // was opened that session (device-base36), which is the best record there is.
+  function guessAdded(c) {
+    const m = /-([0-9a-z]+)$/.exec(c.id || "");
+    const fromId = m ? parseInt(m[1], 36) : NaN;
+    const ceiling = c.e || touch();
+    if (fromId > Date.UTC(2015, 0, 1) && fromId <= ceiling) return fromId;
+    return ceiling;
+  }
+
   // a chosen deck replaces the tag filter; the card-age filter still applies
   function poolSelected(c) {
     const d = activeDeck();
     return d ? inDeck(d, c) : tagSelected(c);
   }
   function activeCards() {
-    return deck.filter(c => !isDeleted(c) && ageSelected(c) && poolSelected(c));
+    return deck.filter(c => !isDeleted(c) && ageSelected(c) && addedSelected(c) && poolSelected(c));
   }
   function cardById(id) { return deck.find(c => c.id === id); }
   // a card's tag field is a ';'-separated string; split into a clean array
@@ -733,12 +780,14 @@
   }
 
   function isNarrowed() {
-    return !!activeDeck() || settings.tagMode === "some" || settings.ages.length !== AGE_KEYS.length;
+    return !!activeDeck() || settings.tagMode === "some" || settings.ages.length !== AGE_KEYS.length
+      || settings.added !== "any";
   }
   function renderFilterBtn() {
     const b = $("filterBtn"), d = activeDeck();
+    const when = settings.added !== "any" ? ADDED.find(a => a.key === settings.added).label : "";
     b.classList.toggle("on", isNarrowed());
-    b.textContent = d ? "Deck: " + d.name : isNarrowed() ? "Filter ●" : "Filter";
+    b.textContent = d ? "Deck: " + d.name : when ? "Added: " + when : isNarrowed() ? "Filter ●" : "Filter";
     b.title = d ? `Deck: ${d.name}` : "Filter";
   }
 
@@ -752,9 +801,9 @@
   // ---------- filter panel ----------
   function tagDisplay(t) { return t === UNTAGGED ? "(untagged)" : t; }
 
-  function optionRow(kind, key, name, sub, count, checked) {
+  function optionRow(kind, key, name, sub, count, checked, radio) {
     return `<label class="fopt${checked ? "" : " off"}">
-      <input type="checkbox" data-kind="${kind}" data-key="${escapeHtml(key)}"${checked ? " checked" : ""}>
+      <input type="${radio ? "radio" : "checkbox"}"${radio ? ` name="${kind}pick"` : ""} data-kind="${kind}" data-key="${escapeHtml(key)}"${checked ? " checked" : ""}>
       <span class="fname">${escapeHtml(name)}${sub ? `<span class="fsub">${escapeHtml(sub)}</span>` : ""}</span>
       <span class="fcnt">${count}</span>
     </label>`;
@@ -773,7 +822,7 @@
     </div>`;
   }
   function renderDecks(live) {
-    const forDecks = live.filter(ageSelected), cur = activeDeck();
+    const forDecks = live.filter(c => ageSelected(c) && addedSelected(c)), cur = activeDeck();
     const list = liveDecks();
     $("deckList").innerHTML = deckRow("", "All cards", "", forDecks.length, !cur)
       + list.map(d => deckRow(d.id, d.name, d.q, forDecks.filter(c => inDeck(d, c)).length,
@@ -790,11 +839,16 @@
     $("tagsOff").innerHTML = d ? `Off while a deck is chosen.` : "";
     // each axis counts against the *other* axis's current selection, so the
     // numbers tell you what you'd actually get by ticking a box
-    const forAges = live.filter(poolSelected);
+    const forAdded = live.filter(c => poolSelected(c) && ageSelected(c));
+    $("addedList").innerHTML = ADDED.map(a =>
+      optionRow("added", a.key, a.label, a.sub || "", forAdded.filter(c => addedIn(a.key, c)).length,
+        settings.added === a.key, true)).join("");
+
+    const forAges = live.filter(c => poolSelected(c) && addedSelected(c));
     const ageCounts = {}; AGE_KEYS.forEach(k => ageCounts[k] = 0);
     forAges.forEach(c => ageCounts[ageOf(c)]++);
 
-    const forTags = live.filter(ageSelected);
+    const forTags = live.filter(c => ageSelected(c) && addedSelected(c));
     const tagCounts = {};
     forTags.forEach(c => tagKeysOf(c).forEach(t => tagCounts[t] = (tagCounts[t] || 0) + 1));
 
@@ -813,6 +867,7 @@
     $("fnone").textContent =
       settings.ages.length === 0 ? "No card ages ticked — nothing will show."
       : (!d && settings.tagMode === "some" && settings.tags.length === 0) ? "No tags ticked — nothing will show."
+      : n === 0 && settings.added !== "any" ? "No cards added in that time match the other filters."
       : n === 0 ? "Nothing matches this combination." : "";
   }
 
@@ -832,9 +887,11 @@
   }
 
   $("fbody").addEventListener("change", e => {
-    const cb = e.target.closest("input[type=checkbox]"); if (!cb) return;
+    const cb = e.target.closest("input[data-kind]"); if (!cb) return;
     const key = cb.getAttribute("data-key");
-    if (cb.getAttribute("data-kind") === "age") {
+    if (cb.getAttribute("data-kind") === "added") {
+      settings.added = key;
+    } else if (cb.getAttribute("data-kind") === "age") {
       settings.ages = cb.checked
         ? AGE_KEYS.filter(k => k === key || settings.ages.includes(k))  // keep canonical order
         : settings.ages.filter(k => k !== key);
@@ -904,6 +961,9 @@
       emptyEl.innerHTML =
           liveDeck().length === 0 ? "No cards yet. Tap <b>+ Add</b> for one, or open <b>Menu</b> to paste a batch."
         : settings.ages.length === 0 ? "No card ages ticked. Open <b>Filter</b> and pick at least one."
+        : settings.added !== "any" && !liveDeck().some(addedSelected)
+            ? `No cards added ${settings.added === "week" ? "in the last 7 days" : settings.added}. `
+              + "Open <b>Filter</b> and set <b>Date added</b> to a wider range."
         : activeDeck() ? `No cards match the deck <b>${escapeHtml(activeDeck().name)}</b> right now`
             + (settings.ages.length !== AGE_KEYS.length ? " with these card ages" : "")
             + ". Tap the <b>Deck</b> button to pick another."
@@ -920,8 +980,10 @@
     tagEl.style.display = tags.length ? "inline" : "none";
     const learn = isMatured(c) ? `<span id="mature">${escapeHtml(ageLabel(c))}</span>` : ageLabel(c);
     const fails = totalFails(c);
+    const added = addedLabel(c);
     ctrEl.innerHTML = `${learn} · ${totalReviews(c)} total`
-      + (fails > 0 ? ` · <span class="failtag">✗ ${fails}</span>` : "");
+      + (fails > 0 ? ` · <span class="failtag">✗ ${fails}</span>` : "")
+      + (added ? ` · ${escapeHtml(added)}` : "");
     // #en/#vi are really "prompt" and "answer" slots; the direction toggle
     // only decides which side of the card goes in which. Grading is identical.
     enEl.textContent = settings.viFirst ? c.vi : c.en;
@@ -1069,12 +1131,14 @@
   }
   function newCard(en, vi, tag) {
     const now = touch();
-    return { id: nextId(), en, vi, tag, prog: 0, r: {}, f: {}, t: now, e: now };
+    return { id: nextId(), en, vi, tag, prog: 0, r: {}, f: {}, t: now, e: now, a: now };
   }
   // device-prefixed so a bulk import here can never collide with a card made
   // on the other device in the same millisecond range
+  // never behind the clock, so an app left open for days still makes ids that
+  // say roughly when the card was made
   let _idc = Date.now();
-  function nextId() { return settings.device + "-" + (_idc++).toString(36); }
+  function nextId() { _idc = Math.max(_idc + 1, Date.now()); return settings.device + "-" + _idc.toString(36); }
 
   // fromBox: the text came from the paste box, so the box is replaced with just
   // the lines that need fixing. From a file, those lines are appended instead.
@@ -1233,6 +1297,7 @@
       if (!c.f && legacyFails) card.f[dev] = legacyFails;
       if (!card.t) card.t = totalReviews(card) ? now : 0;
       if (!card.e) card.e = now;
+      card.a = Number(c.a) || guessAdded(card);
       if (c.del) card.del = Number(c.del) || now;
       return card;
     });
@@ -1316,6 +1381,8 @@
     const text = (b.e || 0) > (a.e || 0) ? b : a;
     out.en = text.en; out.vi = text.vi; out.tag = text.tag;
     out.e = Math.max(a.e || 0, b.e || 0);
+    out.a = Math.min(a.a || Infinity, b.a || Infinity);
+    if (out.a === Infinity) delete out.a;
     // learning progress: whoever practised last (a fail there beats a pass here).
     // dead heat falls to whichever side has done more reps.
     let act;
@@ -1718,7 +1785,7 @@
         <div class="txt">
           <div class="ben">${escapeHtml(c.en) || "<i>(empty)</i>"}</div>
           <div class="bvi">${escapeHtml(c.vi) || "<i>(empty)</i>"}</div>
-          <div class="bmeta">${cardTags(c).map(t => `<span class="btag">${escapeHtml(t)}</span>`).join("")}${escapeHtml(ageLabel(c))} · ${revs} review${revs !== 1 ? "s" : ""}${fails > 0 ? ` · <span class="failtag">${fails} fail${fails !== 1 ? "s" : ""}</span>` : ""}</div>
+          <div class="bmeta">${cardTags(c).map(t => `<span class="btag">${escapeHtml(t)}</span>`).join("")}${escapeHtml(ageLabel(c))} · ${revs} review${revs !== 1 ? "s" : ""}${fails > 0 ? ` · <span class="failtag">${fails} fail${fails !== 1 ? "s" : ""}</span>` : ""}${c.a ? ` · ${escapeHtml(addedLabel(c))}` : ""}</div>
         </div>
         <div class="bbtns">
           <button class="edit">Edit</button>
@@ -1956,7 +2023,8 @@
     const revs = totalReviews(c), fails = totalFails(c);
     $("eReviews").textContent = `${revs} total review${revs !== 1 ? "s" : ""} · `
       + ageLabel(c)
-      + ` · ${fails} fail${fails !== 1 ? "s" : ""}`;
+      + ` · ${fails} fail${fails !== 1 ? "s" : ""}`
+      + (c.a ? " · " + addedLabel(c) : "");
   }
   function openEdit(id) {
     const c = cardById(id); if (!c) return;
@@ -2166,6 +2234,7 @@
     saveSettings();
   }
   if (!Array.isArray(settings.tags)) settings.tags = [];
+  if (!ADDED_KEYS.includes(settings.added)) settings.added = "any";
   settings.ages = AGE_KEYS.filter(k => settings.ages.includes(k)); // canonical order
 
   // Migrate to the sync-capable shape. Everything already here is credited to
@@ -2183,6 +2252,7 @@
       c.e = touch();
       migrated = true;
     }
+    if (!c.a) { c.a = guessAdded(c); migrated = true; }
   });
   // drop tombstones old enough that both devices have long since seen them
   const cutoff = touch() - TOMBSTONE_TTL;
